@@ -21,6 +21,7 @@
     "app": "npm run build && npm run prepare:sqlite && electron .",
     "app:dev": "npm run prepare:sqlite && electron .",
     "prepare:sqlite": "node scripts/prepare-sqlite.cjs",
+    "hooks:install": "git config core.hooksPath .githooks",
     "dist": "npm run build && electron-builder --win nsis --x64"
   },
   "dependencies": {

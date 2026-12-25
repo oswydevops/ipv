@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useMemo, useEffect, useCallback } from 'react';
-import { ViewType, Product, IPVRow, Denomination, BackupRecord, SaleRecord, SaleItem, ReturnRecord, ReturnItem, MermaItem } from '../types';
+import { ViewType, Product, IPVRow, Denomination, BackupRecord, SaleRecord, SaleItem, ReturnRecord, ReturnItem, MermaItem, InventoryPurchase } from '../types';
 import { IpvDay, IpvDayRow, SaleInput, DayClose, LicenseStatus } from '../data/api';
 import {
   ACTIVATION_CODE_LENGTH,
@@ -218,6 +218,7 @@ interface AppContextType {
   totalDevolucionesEfectivoToday: number;
   totalDevolucionesTransferenciaToday: number;
   mermaItems: MermaItem[];
+  inventoryPurchases: InventoryPurchase[];
   venderMermaConDescuento: (mermaId: string, newPrice: number, note?: string) => Promise<boolean>;
   enviarMermaAlmacen: (mermaId: string, note?: string) => Promise<boolean>;
   enviarMermaAStock: (mermaId: string, note?: string) => Promise<boolean>;
@@ -290,6 +291,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
   const [sales, setSales] = useState<SaleRecord[]>([]);
   const [returns, setReturns] = useState<ReturnRecord[]>([]);
+  const [inventoryPurchases, setInventoryPurchases] = useState<InventoryPurchase[]>([]);
   const [mermaItems, setMermaItems] = useState<MermaItem[]>(() => {
     try {
       const raw = localStorage.getItem('ipv_mermas_v2');
@@ -490,6 +492,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const raw = localStorage.getItem('ipv_returns_v2');
           if (raw) setReturns(JSON.parse(raw));
         } catch {}
+      }
+
+      if (window.api.purchases) {
+        try {
+          setInventoryPurchases((await window.api.purchases.list()) || []);
+        } catch (err) {
+          console.error('Error al cargar el registro de inversión:', err);
+        }
       }
 
       if (window.api && (window.api as any).mermas) {
@@ -1357,6 +1367,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSales([]);
       setReturns([]);
       setMermaItems([]);
+      setInventoryPurchases([]);
       setCurrentIpvDay(null);
       setIsCurrentDayClosed(false);
       setBackupRecords([]);
@@ -1479,6 +1490,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         totalDevolucionesEfectivoToday,
         totalDevolucionesTransferenciaToday,
         mermaItems,
+        inventoryPurchases,
         venderMermaConDescuento,
         enviarMermaAlmacen,
         enviarMermaAStock,

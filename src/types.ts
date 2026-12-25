@@ -144,6 +144,21 @@ export interface ReturnRecord {
   createdAt: string;
 }
 
+export interface InventoryPurchase {
+  id: number | string;
+  productId: string;
+  code: string;
+  name: string;
+  date: string; // AAAA-MM-DD
+  timestamp: string;
+  quantity: number;
+  unitCost: number;
+  total: number;
+  location: 'mostrador' | 'almacen';
+  source: 'inicial' | 'entrada' | 'ajuste';
+  note?: string;
+}
+
 export interface MermaItem {
   id: string;
   returnId: string;

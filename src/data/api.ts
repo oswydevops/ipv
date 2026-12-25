@@ -1,4 +1,4 @@
-import type { Product } from '../types';
+import type { InventoryPurchase, Product } from '../types';
 
 export type PaymentMethod = 'efectivo' | 'transferencia' | 'mixto';
 
@@ -127,6 +127,9 @@ export interface IpvApi {
     delete(id: string): Promise<{ id: string; mode: 'deleted' | 'archived' }>;
     addStock(id: string, qty: number, note?: string): Promise<Product>;
     reponerStock(id: string, qty: number): Promise<Product>;
+  };
+  purchases?: {
+    list(startDate?: string, endDate?: string): Promise<InventoryPurchase[]>;
   };
   sales: {
     record(input: SaleInput): Promise<Sale>;

@@ -49,6 +49,7 @@ export const ReportsView: React.FC = () => {
     products = [],
     returns = [],
     mermaItems = [],
+    inventoryPurchases = [],
     todayDate,
     activationContactInfo,
   } = useApp();
@@ -135,8 +136,29 @@ export const ReportsView: React.FC = () => {
       }
     });
 
+    // Agregar cualquier otro mes con compras de mercancía (inversión)
+    inventoryPurchases.forEach((p) => {
+      if (p.date && p.date.length >= 7) {
+        const ym = p.date.slice(0, 7);
+        if (!monthsMap.has(ym)) {
+          const parts = ym.split('-');
+          const y = parseInt(parts[0], 10);
+          const m = parseInt(parts[1], 10) - 1;
+          if (!isNaN(y) && !isNaN(m) && m >= 0 && m < 12) {
+            monthsMap.set(ym, {
+              key: ym,
+              name: `${MONTH_NAMES[m]} ${y}`,
+              shortName: SHORT_MONTH_NAMES[m],
+              year: y,
+              month: m,
+            });
+          }
+        }
+      }
+    });
+
     return Array.from(monthsMap.values()).sort((a, b) => b.key.localeCompare(a.key));
-  }, [refDate, sales, returns]);
+  }, [refDate, sales, returns, inventoryPurchases]);
 
   const defaultMonthKey = availableMonths[0]?.key || `${refDate.getFullYear()}-${String(refDate.getMonth() + 1).padStart(2, '0')}`;
   const [selectedMonthKey, setSelectedMonthKey] = useState<string>(defaultMonthKey);
@@ -203,6 +225,25 @@ export const ReportsView: React.FC = () => {
       return dayNum >= weekStartDay && dayNum <= weekEndDay;
     });
   }, [returns, periodTab, availableMonths, currentMonthOption.key, weekStartDay, weekEndDay]);
+
+  // Compras de mercancía (inversión) del periodo seleccionado
+  const periodFilteredPurchases = useMemo(() => {
+    if (periodTab === 'trimestral') {
+      const allowedKeys = new Set(availableMonths.slice(0, 3).map((m) => m.key));
+      return inventoryPurchases.filter((p) => p.date && allowedKeys.has(p.date.slice(0, 7)));
+    }
+
+    if (periodTab === 'mensual') {
+      return inventoryPurchases.filter((p) => p.date && p.date.startsWith(currentMonthOption.key));
+    }
+
+    // Semanal
+    return inventoryPurchases.filter((p) => {
+      if (!p.date || !p.date.startsWith(currentMonthOption.key)) return false;
+      const dayNum = parseInt(p.date.split('-')[2], 10);
+      return dayNum >= weekStartDay && dayNum <= weekEndDay;
+    });
+  }, [inventoryPurchases, periodTab, availableMonths, currentMonthOption.key, weekStartDay, weekEndDay]);
 
   const periodFilteredMermas = useMemo(() => {
     return mermaItems.filter((item) => {
@@ -316,7 +357,15 @@ export const ReportsView: React.FC = () => {
   const netProfit = periodNetRevenue - periodCost;
   const marginPct = periodNetRevenue > 0 ? ((netProfit / periodNetRevenue) * 100).toFixed(1) : (periodTotalRevenue > 0 ? ((netProfit / periodTotalRevenue) * 100).toFixed(1) : '0.0');
 
-  const totalInventoryInvestment = useMemo(
+  // Inversión acumulada del periodo: suma de toda la mercancía que entró (compras).
+  // No disminuye al vender; solo depende de las entradas registradas en el periodo.
+  const periodInvestment = useMemo(
+    () => periodFilteredPurchases.reduce((total, p) => total + (Number(p.total) || 0), 0),
+    [periodFilteredPurchases]
+  );
+
+  // Valor actual del inventario (referencia): sí baja a medida que se vende.
+  const currentInventoryValue = useMemo(
     () => products.reduce((total, product) => {
       const inventoryQuantity = (Number(product.stock) || 0) + (Number(product.almacenStock) || 0);
       return total + (Number(product.purchasePrice) || 0) * inventoryQuantity;
@@ -331,7 +380,7 @@ export const ReportsView: React.FC = () => {
         product: null,
         writtenOffLoss: returnDestinationStats.writtenOffLoss,
         netProfit,
-        investment: totalInventoryInvestment,
+        investment: periodInvestment,
       };
     }
 
@@ -367,14 +416,16 @@ export const ReportsView: React.FC = () => {
       if (item.productId !== selectedProduct.id || item.status !== 'baja_definitiva') return total;
       return total + item.quantity * (Number(selectedProduct.purchasePrice) || 0);
     }, 0);
-    const inventoryQuantity =
-      (Number(selectedProduct.stock) || 0) + (Number(selectedProduct.almacenStock) || 0);
+    const productInvestment = periodFilteredPurchases.reduce(
+      (total, p) => (p.productId === selectedProduct.id ? total + (Number(p.total) || 0) : total),
+      0
+    );
 
     return {
       product: selectedProduct,
       writtenOffLoss,
       netProfit: Math.max(0, productSales - productRefunds) - productCost,
-      investment: (Number(selectedProduct.purchasePrice) || 0) * inventoryQuantity,
+      investment: productInvestment,
     };
   }, [
     comparisonProductId,
@@ -382,9 +433,10 @@ export const ReportsView: React.FC = () => {
     periodFilteredSales,
     periodFilteredReturns,
     periodFilteredMermas,
+    periodFilteredPurchases,
     returnDestinationStats.writtenOffLoss,
     netProfit,
-    totalInventoryInvestment,
+    periodInvestment,
   ]);
 
   const comparisonChartData = [
@@ -745,6 +797,8 @@ export const ReportsView: React.FC = () => {
       `Total Devoluciones / Reembolsos (CUP),${returnsStats.totalRefund.toFixed(2)}`,
       `Ventas Netas Realizadas (CUP),${periodNetRevenue.toFixed(2)}`,
       `Costo de Compra de Artículos Vendidos (CUP),${periodCost.toFixed(2)}`,
+      `Inversión en Mercancía del Periodo (CUP),${periodInvestment.toFixed(2)}`,
+      `Valor Actual del Inventario (CUP),${currentInventoryValue.toFixed(2)}`,
       `Cantidad de Devoluciones Procesadas,${returnsStats.count}`,
       `Unidades Devueltas Totales,${returnsStats.returnedUnits}`,
       `Unidades en Mal Estado (Merma),${returnsStats.damagedUnits}`,
@@ -1170,18 +1224,28 @@ export const ReportsView: React.FC = () => {
           <div className="flex items-start justify-between">
             <div className="flex min-w-0 flex-col gap-1">
               <span className="text-xs font-semibold tracking-wide text-amber-700 uppercase">
-                Inversión Total
+                {periodTab === 'semanal'
+                  ? `Inversión (${selectedWeekDef.label})`
+                  : periodTab === 'mensual'
+                  ? `Inversión (${currentMonthOption.name})`
+                  : 'Inversión (Trimestre)'}
               </span>
-              <span className="text-xl font-headline font-bold text-amber-800 tracking-tight font-mono mt-0.5 truncate" title={`${formatCUP(totalInventoryInvestment)} CUP`}>
-                {formatCUP(totalInventoryInvestment)}
+              <span className="text-xl font-headline font-bold text-amber-800 tracking-tight font-mono mt-0.5 truncate" title={`${formatCUP(periodInvestment)} CUP`}>
+                {formatCUP(periodInvestment)}
               </span>
               <span className="text-[10px] font-semibold text-amber-700 font-mono">CUP</span>
             </div>
           </div>
-          <div className="flex items-center mt-4 pt-3 border-t border-outline-variant/15">
+          <div className="flex flex-col gap-1 mt-4 pt-3 border-t border-outline-variant/15">
             <span className="text-[10px] text-on-surface-variant font-medium">
-              Precio de compra × unidades en stock y almacén
+              Mercancía comprada en el período (no baja al vender)
             </span>
+            <div className="flex justify-between items-center text-[10px] text-on-surface-variant">
+              <span>Valor actual en inventario</span>
+              <span className="font-semibold text-on-surface font-mono" title={`${formatCUP(currentInventoryValue)} CUP`}>
+                {formatCUP(currentInventoryValue)}
+              </span>
+            </div>
           </div>
         </div>
       </div>
@@ -1370,7 +1434,7 @@ export const ReportsView: React.FC = () => {
             </div>
           </div>
           <p className="mt-3 text-[10px] text-on-surface-variant">
-            La inversión corresponde al inventario disponible actual; las pérdidas y ganancias se calculan para el período. El anillo compara magnitudes.
+            La inversión es la mercancía comprada en el período (no disminuye con las ventas); las pérdidas y ganancias también se calculan para el período. El anillo compara magnitudes.
           </p>
         </div>
       </div>

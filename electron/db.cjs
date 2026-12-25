@@ -525,7 +525,74 @@ const MIGRATIONS = [
       ADD COLUMN opening_cash_amount REAL NOT NULL DEFAULT 0 CHECK (opening_cash_amount >= 0);
     `);
   },
+  (db) => {
+    // Registro acumulativo de la inversión: cada vez que entra mercancía comprada
+    // (stock inicial, entradas, aumentos manuales en mostrador o almacén) se anota
+    // su costo con la fecha. Las ventas NO lo reducen; así los reportes pueden
+    // mostrar cuánto se invirtió en una semana, mes o trimestre.
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS inventory_purchases (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        product_id TEXT NOT NULL,
+        date       TEXT NOT NULL,
+        ts         TEXT NOT NULL,
+        qty        REAL NOT NULL CHECK (qty > 0),
+        unit_cost  REAL NOT NULL DEFAULT 0 CHECK (unit_cost >= 0),
+        total      REAL NOT NULL DEFAULT 0,
+        location   TEXT NOT NULL CHECK (location IN ('mostrador','almacen')),
+        source     TEXT NOT NULL CHECK (source IN ('inicial','entrada','ajuste')),
+        note       TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_purchases_date ON inventory_purchases(date, product_id);
+    `);
+    if (!db.prepare('SELECT 1 FROM inventory_purchases LIMIT 1').get()) backfillInventoryPurchases(db);
+  },
 ];
+
+/**
+ * Reconstruye el registro de inversión a partir del historial existente, para
+ * bases de datos (o respaldos) anteriores a la tabla `inventory_purchases`.
+ * - Mostrador: movimientos positivos 'inicial', 'ajuste' y 'entrada', excepto las
+ *   reposiciones desde almacén y los reingresos de devoluciones (no son compras).
+ * - Almacén: no tiene historial; se estima como existencia actual + lo ya
+ *   repuesto al mostrador - lo que volvió desde mermas, fechado en la creación.
+ * El costo usa el precio de compra actual del producto.
+ */
+function backfillInventoryPurchases(db) {
+  db.exec(`
+    INSERT INTO inventory_purchases (product_id, date, ts, qty, unit_cost, total, location, source, note)
+    SELECT m.product_id, m.date, m.ts, m.qty, p.purchase_price, ROUND(m.qty * p.purchase_price, 2),
+           'mostrador',
+           CASE m.type WHEN 'inicial' THEN 'inicial' WHEN 'entrada' THEN 'entrada' ELSE 'ajuste' END,
+           'Reconstruido desde el historial'
+      FROM stock_movements m
+      JOIN products p ON p.id = m.product_id
+     WHERE m.qty > 0
+       AND (
+         m.type IN ('inicial', 'ajuste')
+         OR (
+           m.type = 'entrada'
+           AND COALESCE(m.note, '') NOT LIKE 'Reposición desde almacén%'
+           AND COALESCE(m.note, '') NOT LIKE 'Devolución %'
+         )
+       );
+
+    INSERT INTO inventory_purchases (product_id, date, ts, qty, unit_cost, total, location, source, note)
+    SELECT id, substr(created_at, 1, 10), created_at, qty, purchase_price, ROUND(qty * purchase_price, 2),
+           'almacen', 'inicial', 'Reconstruido desde el historial'
+      FROM (
+        SELECT p.id, p.created_at, p.purchase_price,
+               p.almacen_stock
+               + COALESCE((SELECT SUM(m.qty) FROM stock_movements m
+                            WHERE m.product_id = p.id AND m.type = 'entrada'
+                              AND m.note LIKE 'Reposición desde almacén%'), 0)
+               - COALESCE((SELECT SUM(mi.quantity) FROM merma_items mi
+                            WHERE mi.product_id = p.id AND mi.status = 'devuelto_a_almacen'), 0) AS qty
+          FROM products p
+      )
+     WHERE qty > 0;
+  `);
+}
 
 function migrate(db) {
   const current = db.pragma('user_version', { simple: true });
@@ -703,6 +770,45 @@ function createRepo(db, {
     q.setStock.run(qty, productId);
   }
 
+  // Anota mercancía que entra al negocio (compra). No se descuenta al vender.
+  function recordPurchase(productId, qty, location, source, note = null) {
+    const n = Number(qty);
+    if (!isNum(n) || n <= 0) return;
+    const p = q.productById.get(productId);
+    const unitCost = round2(Number(p?.purchase_price) || 0);
+    db.prepare(
+      `INSERT INTO inventory_purchases (product_id, date, ts, qty, unit_cost, total, location, source, note)
+       VALUES (?,?,?,?,?,?,?,?,?)`
+    ).run(productId, today(), nowStamp(), n, unitCost, round2(n * unitCost), location, source, note);
+  }
+
+  function listPurchases(startDate, endDate) {
+    const where = [];
+    const params = [];
+    if (startDate) { where.push('ip.date >= ?'); params.push(assertDate(startDate)); }
+    if (endDate) { where.push('ip.date <= ?'); params.push(assertDate(endDate)); }
+    return db.prepare(
+      `SELECT ip.*, p.code, p.name
+         FROM inventory_purchases ip
+         LEFT JOIN products p ON p.id = ip.product_id
+        ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+        ORDER BY ip.date DESC, ip.id DESC`
+    ).all(...params).map((r) => ({
+      id: r.id,
+      productId: r.product_id,
+      code: r.code || '',
+      name: r.name || '',
+      date: r.date,
+      timestamp: r.ts,
+      quantity: r.qty,
+      unitCost: r.unit_cost,
+      total: r.total,
+      location: r.location,
+      source: r.source,
+      note: r.note || undefined,
+    }));
+  }
+
   /* ---------------- Productos ---------------- */
   function nextCode() {
     let max = 0;
@@ -751,6 +857,8 @@ function createRepo(db, {
       nowStamp()
     );
     if (stock > 0) move(id, 'inicial', stock, { note: 'Stock inicial mostrador' });
+    recordPurchase(id, stock, 'mostrador', 'inicial', 'Stock inicial mostrador');
+    recordPurchase(id, almacenStock, 'almacen', 'inicial', 'Stock inicial almacén');
     return mapProduct(q.productById.get(id));
   });
 
@@ -793,11 +901,15 @@ function createRepo(db, {
       if (!isNum(target) || target < 0) throw new DomainError('INVALID', 'Stock inválido.');
       const delta = round2(target - cur.stock);
       if (delta !== 0) move(id, 'ajuste', delta, { note: 'Ajuste manual desde catálogo' });
+      // Solo los aumentos son mercancía nueva; las bajas manuales no "devuelven" la inversión.
+      if (delta > 0) recordPurchase(id, delta, 'mostrador', 'ajuste', 'Aumento manual desde catálogo');
     }
     if (patch.almacenStock !== undefined) {
       const astock = Number(patch.almacenStock);
       if (!isNum(astock) || astock < 0) throw new DomainError('INVALID', 'Stock en almacén inválido.');
       db.prepare('UPDATE products SET almacen_stock = ? WHERE id = ?').run(astock, id);
+      const almacenDelta = round2(astock - Number(cur.almacen_stock || 0));
+      if (almacenDelta > 0) recordPurchase(id, almacenDelta, 'almacen', 'ajuste', 'Aumento manual de almacén');
     }
     return mapProduct(q.productById.get(id));
   });
@@ -843,6 +955,8 @@ function createRepo(db, {
       db.prepare('UPDATE products SET archived = 1 WHERE id = ?').run(id);
       return { id, mode: 'archived' };
     }
+    // Un producto sin historial se creó por error: su inversión registrada se descarta.
+    db.prepare('DELETE FROM inventory_purchases WHERE product_id = ?').run(id);
     db.prepare('DELETE FROM products WHERE id = ?').run(id);
     return { id, mode: 'deleted' };
   });
@@ -852,6 +966,7 @@ function createRepo(db, {
     if (!p || p.archived) throw new DomainError('NOT_FOUND', 'Producto no encontrado.');
     if (!isNum(qty) || qty <= 0) throw new DomainError('INVALID', 'La entrada debe ser una cantidad positiva.');
     move(productId, 'entrada', qty, { note: note || null });
+    recordPurchase(productId, qty, 'mostrador', 'entrada', note || null);
     return mapProduct(q.productById.get(productId));
   });
 
@@ -1158,9 +1273,12 @@ function createRepo(db, {
   // orden de inserción respetando claves foráneas; el borrado va al revés
   const BACKUP_FORMAT = 1;
 
+  // Tablas añadidas después: se exportan, pero un respaldo antiguo puede no traerlas.
+  const OPTIONAL_TABLES = ['inventory_purchases'];
+
   function exportAll() {
     const tables = {};
-    for (const t of TABLES) tables[t] = db.prepare(`SELECT * FROM ${t}`).all();
+    for (const t of [...TABLES, ...OPTIONAL_TABLES]) tables[t] = db.prepare(`SELECT * FROM ${t}`).all();
     return { format: BACKUP_FORMAT, schema: db.pragma('user_version', { simple: true }), exportedAt: nowStamp(), tables };
   }
 
@@ -1171,9 +1289,10 @@ function createRepo(db, {
       throw new DomainError('BAD_BACKUP', 'El respaldo es de otra versión de la base de datos.');
     }
     for (const t of TABLES) if (!Array.isArray(data.tables[t])) throw new DomainError('BAD_BACKUP', `Falta la tabla ${t} en el respaldo.`);
-    for (const t of [...TABLES].reverse()) db.prepare(`DELETE FROM ${t}`).run();
-    db.prepare("DELETE FROM sqlite_sequence WHERE name IN ('sale_items','stock_movements','return_items')").run();
-    for (const t of TABLES) {
+    for (const t of [...TABLES, ...OPTIONAL_TABLES].reverse()) db.prepare(`DELETE FROM ${t}`).run();
+    db.prepare("DELETE FROM sqlite_sequence WHERE name IN ('sale_items','stock_movements','return_items','inventory_purchases')").run();
+    const hasPurchases = Array.isArray(data.tables.inventory_purchases);
+    for (const t of hasPurchases ? [...TABLES, ...OPTIONAL_TABLES] : TABLES) {
       const rows = data.tables[t];
       if (!rows.length) continue;
       const cols = Object.keys(rows[0]);
@@ -1212,6 +1331,7 @@ function createRepo(db, {
             AND m.condition = ri.condition
         );
     `);
+    if (!hasPurchases) backfillInventoryPurchases(db);
     return { restored: Object.fromEntries(TABLES.map((t) => [t, data.tables[t].length])) };
   });
 
@@ -1508,11 +1628,11 @@ db.prepare(`
 
   const resetAll = db.transaction(() => {
     const cleared = {};
-    for (const t of [...TABLES].reverse()) {
+    for (const t of [...TABLES, ...OPTIONAL_TABLES].reverse()) {
       cleared[t] = db.prepare(`SELECT COUNT(*) AS count FROM ${t}`).get().count;
       db.prepare(`DELETE FROM ${t}`).run();
     }
-    db.prepare("DELETE FROM sqlite_sequence WHERE name IN ('sale_items','stock_movements','return_items')").run();
+    db.prepare("DELETE FROM sqlite_sequence WHERE name IN ('sale_items','stock_movements','return_items','inventory_purchases')").run();
     db.prepare("INSERT INTO meta (key, value) VALUES ('ticket_seq', '100')").run();
     return { ok: true, cleared };
   });
@@ -1523,6 +1643,7 @@ db.prepare(`
     getInstallationIdentity: () => installationIdentity,
     installationMatches,
     listProducts, createProduct, updateProduct, archiveProduct, deleteProduct, addStock, reponerStock,
+    listPurchases,
     recordSale, voidSale, listSales, listSalesRange,
     recordReturn, listReturns, listMermas, venderMermaConDescuento, enviarMermaAlmacen, enviarMermaAStock,
     darDeBajaMerma, revocarMerma,

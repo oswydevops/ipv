@@ -1,5 +1,5 @@
 import type { IpvApi, Sale, SaleInput, IpvDay, DayClose, DenominationInput } from './api';
-import type { Product } from '../types';
+import type { InventoryPurchase, Product } from '../types';
 import { INITIAL_PRODUCTS, INITIAL_IPV_ROWS, INITIAL_DENOMINATIONS } from './initialData';
 
 const STORAGE_KEYS = {
@@ -9,6 +9,7 @@ const STORAGE_KEYS = {
   DATE: 'ipv_date_v2',
   RETURNS: 'ipv_returns_v2',
   MERMAS: 'ipv_mermas_v2',
+  PURCHASES: 'ipv_purchases_v2',
 };
 
 // Limpieza automática de datos de prueba / mock anteriores
@@ -59,8 +60,54 @@ export function createFallbackApi(): IpvApi {
   let sales = purgeOldSales(getStored<Sale[]>(STORAGE_KEYS.SALES, []));
   let closes = getStored<DayClose[]>(STORAGE_KEYS.CLOSES, []);
   let returns = getStored<any[]>(STORAGE_KEYS.RETURNS, []);
+  let purchases = getStored<InventoryPurchase[] | null>(STORAGE_KEYS.PURCHASES, null);
+  if (!purchases) {
+    // Primera vez con el registro de inversión: se parte del inventario actual.
+    const today = getTodayStr();
+    purchases = [];
+    products.forEach((p) => {
+      const qty = (Number(p.stock) || 0) + (Number(p.almacenStock) || 0);
+      const unitCost = Number(p.purchasePrice) || 0;
+      if (qty > 0) {
+        purchases!.push({
+          id: `pur-${p.id}-init`, productId: p.id, code: p.code, name: p.name, date: today,
+          timestamp: `${today} 00:00`, quantity: qty, unitCost, total: qty * unitCost,
+          location: 'mostrador', source: 'inicial', note: 'Reconstruido desde el inventario',
+        });
+      }
+    });
+    setStored(STORAGE_KEYS.PURCHASES, purchases);
+  }
+
+  const recordPurchase = (
+    prod: Product,
+    qty: number,
+    location: InventoryPurchase['location'],
+    source: InventoryPurchase['source'],
+    note?: string
+  ) => {
+    const n = Number(qty);
+    if (!Number.isFinite(n) || n <= 0) return;
+    const now = new Date();
+    const unitCost = Number(prod.purchasePrice) || 0;
+    purchases!.push({
+      id: `pur-${Date.now()}-${purchases!.length}`,
+      productId: prod.id,
+      code: prod.code,
+      name: prod.name,
+      date: getTodayStr(),
+      timestamp: `${getTodayStr()} ${pad(now.getHours())}:${pad(now.getMinutes())}`,
+      quantity: n,
+      unitCost,
+      total: Math.round(n * unitCost * 100) / 100,
+      location,
+      source,
+      note,
+    });
+  };
 
   const persist = () => {
+    setStored(STORAGE_KEYS.PURCHASES, purchases);
     setStored(STORAGE_KEYS.PRODUCTS, products);
     setStored(STORAGE_KEYS.SALES, purgeOldSales(sales));
     setStored(STORAGE_KEYS.CLOSES, closes);
@@ -101,6 +148,8 @@ export function createFallbackApi(): IpvApi {
           createdAt: `${pad(now.getDate())}/${pad(now.getMonth() + 1)}/${now.getFullYear()} • ${pad(now.getHours())}:${pad(now.getMinutes())} hrs`,
         };
         products = [newProd, ...products];
+        recordPurchase(newProd, newProd.stock, 'mostrador', 'inicial', 'Stock inicial mostrador');
+        recordPurchase(newProd, newProd.almacenStock || 0, 'almacen', 'inicial', 'Stock inicial almacén');
         persist();
         return newProd;
       },
@@ -122,7 +171,11 @@ export function createFallbackApi(): IpvApi {
           const ms = updated.minStock;
           updated.status = s === 0 ? 'out' : s <= ms ? 'low' : 'ok';
         }
+        const original = products[idx];
         products[idx] = updated;
+        // Solo los aumentos de existencia cuentan como mercancía comprada.
+        recordPurchase(updated, (Number(updated.stock) || 0) - (Number(original.stock) || 0), 'mostrador', 'ajuste', 'Aumento manual desde catálogo');
+        recordPurchase(updated, (Number(updated.almacenStock) || 0) - (Number(original.almacenStock) || 0), 'almacen', 'ajuste', 'Aumento manual de almacén');
         persist();
         return updated;
       },
@@ -144,6 +197,7 @@ export function createFallbackApi(): IpvApi {
         prod.stock = newStock;
         prod.status = newStock === 0 ? 'out' : newStock <= prod.minStock ? 'low' : 'ok';
         products[idx] = prod;
+        recordPurchase(prod, Number(qty), 'mostrador', 'entrada', _note);
         persist();
         return prod;
       },
@@ -162,6 +216,14 @@ export function createFallbackApi(): IpvApi {
         products[idx] = prod;
         persist();
         return prod;
+      },
+    },
+
+    purchases: {
+      async list(startDate?: string, endDate?: string) {
+        return purchases!
+          .filter((p) => (!startDate || p.date >= startDate) && (!endDate || p.date <= endDate))
+          .sort((a, b) => b.date.localeCompare(a.date));
       },
     },
 
@@ -514,7 +576,9 @@ export function createFallbackApi(): IpvApi {
         sales = [];
         closes = [];
         returns = [];
+        purchases = [];
         for (const key of [
+          STORAGE_KEYS.PURCHASES,
           STORAGE_KEYS.PRODUCTS,
           STORAGE_KEYS.SALES,
           STORAGE_KEYS.CLOSES,

@@ -1,0 +1,40 @@
+#!/bin/sh
+# Al subir a main pregunta qué tipo de actualización es (major, minor o patch).
+# La respuesta se guarda en origin como refs/bump/<commit> y la lee
+# .github/workflows/release.yml para calcular la nueva versión.
+# Sin ventana: RELEASE_TYPE=minor git push
+
+remote="$1"
+[ -n "$CI" ] && exit 0
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$remote_ref" = "refs/heads/main" ] || continue
+  # Borrado de la rama
+  case "$local_sha" in *[!0]*) ;; *) continue ;; esac
+  # Si falta hacer pull, git rechazará el push: no se pregunta todavía
+  case "$remote_sha" in
+    *[!0]*) git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null || continue ;;
+  esac
+  # Commits que el workflow no publica
+  case "$(git log -1 --format=%B "$local_sha")" in
+    *"[no-release]"*|*"[skip ci]"*) continue ;;
+  esac
+
+  tipo="$RELEASE_TYPE"
+  if [ -z "$tipo" ]; then
+    tipo=$(powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File scripts/ask-version.ps1 </dev/null | tr -d '\r\n')
+  fi
+  case "$tipo" in
+    major|minor|patch) ;;
+    *) echo "Push cancelado: no se eligió el tipo de actualización." >&2; exit 1 ;;
+  esac
+
+  tree=$(git mktree </dev/null) &&
+  nota=$(git commit-tree "$tree" -m "$tipo") &&
+  git push --quiet --no-verify --force "$remote" "$nota:refs/bump/$local_sha" </dev/null || {
+    echo "Push cancelado: no se pudo guardar el tipo de actualización." >&2
+    exit 1
+  }
+  echo "Tipo de actualización: $tipo" >&2
+done
+exit 0

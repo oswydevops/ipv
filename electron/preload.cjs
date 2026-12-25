@@ -28,6 +28,9 @@ contextBridge.exposeInMainWorld('api', {
     addStock: (id, qty, note) => call('products:addStock', id, qty, note),
     reponerStock: (id, qty) => call('products:reponerStock', id, qty),
   },
+  purchases: {
+    list: (startDate, endDate) => call('purchases:list', startDate, endDate),
+  },
   sales: {
     record: (input) => call('sales:record', input),
     void: (id) => call('sales:void', id),

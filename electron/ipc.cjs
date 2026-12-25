@@ -192,6 +192,7 @@ function buildHandlers(repo, { dialog, getWindow, fs, db, isPackaged = true, tri
     'products:delete': (id) => repo.deleteProduct(id),
     'products:addStock': (id, qty, note) => repo.addStock(id, qty, note),
     'products:reponerStock': (id, qty) => repo.reponerStock(id, qty),
+    'purchases:list': (startDate, endDate) => repo.listPurchases(startDate, endDate),
 
     'sales:record': (input) => repo.recordSale(input),
     'sales:void': (id) => repo.voidSale(id),

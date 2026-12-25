@@ -9,6 +9,12 @@ on:
       - '.codegraph/**'
       - '.gitignore'
   workflow_dispatch:
+    inputs:
+      tipo:
+        description: Tipo de actualización
+        type: choice
+        options: [patch, minor, major]
+        default: patch
 
 # Evita que dos pushes seguidos calculen la misma versión
 concurrency:
@@ -39,15 +45,36 @@ jobs:
           node-version: 20
           cache: npm
 
+      # El tipo lo elige quien hace push (.githooks/pre-push) y llega en refs/bump/<commit>
       - name: Calcular la nueva versión
         shell: pwsh
+        env:
+          TIPO_MANUAL: ${{ inputs.tipo }}
         run: |
           $pkg = [version](node -p "require('./package.json').version")
           $last = gh release list -R oswydevops/offlineipvreleases -L 1 --json tagName --jq '.[0].tagName'
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          $tipo = $env:TIPO_MANUAL
+          if (-not $tipo) {
+            git fetch --quiet origin '+refs/bump/*:refs/bump/*'
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            # Si hay varios push sin publicar, manda el cambio más importante
+            $commits = @(git rev-parse HEAD)
+            if ($last -and (git tag --list $last)) { $commits += @(git rev-list "$last..HEAD") }
+            $tipos = foreach ($c in $commits) {
+              if (git for-each-ref "refs/bump/$c") { git log -1 --format=%s "refs/bump/$c" }
+            }
+            $tipo = 'major', 'minor', 'patch' | Where-Object { $tipos -contains $_ } | Select-Object -First 1
+          }
 
           if ($last -and $last -ne 'null') {
             $lastV = [version]($last.TrimStart('v'))
-            if ($pkg -gt $lastV) {
+            if ($tipo -eq 'major') {
+              $next = [version]::new($lastV.Major + 1, 0, 0)
+            } elseif ($tipo -eq 'minor') {
+              $next = [version]::new($lastV.Major, $lastV.Minor + 1, 0)
+            } elseif (-not $tipo -and $pkg -gt $lastV) {
               $next = $pkg
             } else {
               $next = [version]::new($lastV.Major, $lastV.Minor, $lastV.Build + 1)
@@ -56,8 +83,9 @@ jobs:
             $next = $pkg
           }
 
-          Write-Host "package.json: $pkg | último release: $last | nueva versión: $next"
+          Write-Host "tipo: $tipo | package.json: $pkg | último release: $last | nueva versión: $next"
           "VERSION=$next" >> $env:GITHUB_ENV
+          exit 0
 
       - name: Aplicar la versión a package.json
         shell: pwsh
@@ -98,12 +126,29 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add package.json package-lock.json
           git diff --cached --quiet
-          if ($LASTEXITCODE -eq 0) { Write-Host "Sin cambios de versión"; exit 0 }
-          git commit -m "chore(release): v$env:VERSION [skip ci]"
-          git pull --rebase origin main
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "package.json ya tenía la versión: solo se crea el tag"
+          } else {
+            git commit -m "chore(release): v$env:VERSION [skip ci]"
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            git pull --rebase origin main
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            git push origin HEAD:main
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
           git tag "v$env:VERSION"
-          git push origin HEAD:main
           if ($LASTEXITCODE -ne 0) { exit 1 }
           git push origin "v$env:VERSION"
           if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Crear el release en el repo ipv
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "v$env:VERSION"
+          "release/FerreStock-Setup-$env:VERSION-x64.exe"
+          -R oswydevops/ipv
+          --verify-tag
+          --title "FerreStock v$env:VERSION (x64)"
+          --generate-notes

@@ -349,6 +349,54 @@ test('clockStatus: reloj atrasado detecta warning true', () => {
   now = savedNow; // Restaurar reloj
 });
 
+test('inversión: se acumula con las compras y no baja al vender ni al reponer', () => {
+  const sumTotal = (list) => list.reduce((t, p) => t + p.total, 0);
+  const of = (id) => repo.listPurchases().filter((p) => p.productId === id);
+  const inv = repo.createProduct({
+    name: 'Pintura inversión', code: 'INV-001', price: 250, purchasePrice: 100, stock: 10, almacenStock: 5,
+  });
+  assert.strictEqual(sumTotal(of(inv.id)), 1500);
+
+  repo.recordSale({ items: [{ productId: inv.id, quantity: 4 }], paymentMethod: 'efectivo' });
+  assert.strictEqual(sumTotal(of(inv.id)), 1500, 'vender no reduce la inversión');
+
+  repo.addStock(inv.id, 6, 'Compra proveedor');
+  assert.strictEqual(sumTotal(of(inv.id)), 2100);
+
+  repo.reponerStock(inv.id, 3);
+  assert.strictEqual(sumTotal(of(inv.id)), 2100, 'pasar de almacén a mostrador no es una compra');
+
+  repo.updateProduct(inv.id, { stock: 1, almacenStock: 4 });
+  assert.strictEqual(sumTotal(of(inv.id)), 2300, 'baja manual no descuenta; +2 en almacén sí suma');
+
+  const today = repo.today();
+  assert.strictEqual(sumTotal(repo.listPurchases(today, today).filter((p) => p.productId === inv.id)), 2300);
+  assert.strictEqual(repo.listPurchases('2000-01-01', '2000-01-31').length, 0);
+
+  const backup = repo.exportAll();
+  assert.ok(Array.isArray(backup.tables.inventory_purchases));
+});
+
+test('inversión: la migración reconstruye el historial de compras de bases anteriores', () => {
+  const file = path.join(tmp, 'purchases-migration.sqlite');
+  const s1 = openDatabase(file, { clock: () => now });
+  const p = s1.repo.createProduct({ name: 'Cable', price: 50, purchasePrice: 20, stock: 10, almacenStock: 8 });
+  s1.repo.addStock(p.id, 5, 'Entrada de mercancía');
+  s1.repo.reponerStock(p.id, 3);
+  s1.repo.recordSale({ items: [{ productId: p.id, quantity: 7 }], paymentMethod: 'efectivo' });
+  const version = s1.db.pragma('user_version', { simple: true });
+  s1.db.exec(`DROP TABLE inventory_purchases; PRAGMA user_version = ${version - 1};`);
+  s1.close();
+
+  const s2 = openDatabase(file, { clock: () => now });
+  const rebuilt = s2.repo.listPurchases().filter((x) => x.productId === p.id);
+  // mostrador: 10 inicial + 5 entrada; almacén: 5 actuales + 3 ya repuestos = 8
+  assert.strictEqual(rebuilt.filter((x) => x.location === 'mostrador').reduce((t, x) => t + x.quantity, 0), 15);
+  assert.strictEqual(rebuilt.filter((x) => x.location === 'almacen').reduce((t, x) => t + x.quantity, 0), 8);
+  assert.strictEqual(rebuilt.reduce((t, x) => t + x.total, 0), 23 * 20);
+  s2.close();
+});
+
 test('migración repara tablas de devoluciones ausentes', () => {
   const file = path.join(tmp, 'returns-migration.sqlite');
   const oldStore = openDatabase(file, { clock: () => now });
